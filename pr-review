@@ -1,0 +1,135 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+VERSION="0.1.0"
+REVIEWER="claude"
+
+usage() {
+  cat << USAGE
+pr-review v$VERSION - AI-powered PR reviews
+
+Usage: pr-review <pr-url|pr-number> [options]
+
+Options:
+  --reviewer <claude|codex>  Choose reviewer (default: claude)
+  --repo <owner/repo>        Repository (required if using PR number)
+  -h, --help                 Show this help
+
+Examples:
+  pr-review https://github.com/owner/repo/pull/123
+  pr-review 123 --repo owner/repo
+  pr-review 123 --repo owner/repo --reviewer codex
+USAGE
+}
+
+# Parse args
+PR_REF=""
+REPO=""
+
+while [[ $# -gt 0 ]]; do
+  case $1 in
+    --reviewer)
+      REVIEWER="$2"
+      shift 2
+      ;;
+    --repo)
+      REPO="$2"
+      shift 2
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      PR_REF="$1"
+      shift
+      ;;
+  esac
+done
+
+if [[ -z "$PR_REF" ]]; then
+  usage
+  exit 1
+fi
+
+# Extract repo and PR number from URL if provided
+if [[ "$PR_REF" =~ github\.com/([^/]+/[^/]+)/pull/([0-9]+) ]]; then
+  REPO="${BASH_REMATCH[1]}"
+  PR_NUM="${BASH_REMATCH[2]}"
+else
+  PR_NUM="$PR_REF"
+fi
+
+if [[ -z "$REPO" ]]; then
+  echo "Error: Could not determine repository. Use --repo owner/repo" >&2
+  exit 1
+fi
+
+echo "🔍 Fetching PR #$PR_NUM from $REPO..."
+
+# Get PR info
+PR_INFO=$(gh pr view "$PR_NUM" --repo "$REPO" --json title,body,author,additions,deletions,changedFiles 2>/dev/null) || {
+  echo "Error: Could not fetch PR info. Check the URL/number and your gh auth." >&2
+  exit 1
+}
+
+TITLE=$(echo "$PR_INFO" | jq -r '.title')
+AUTHOR=$(echo "$PR_INFO" | jq -r '.author.login')
+ADDITIONS=$(echo "$PR_INFO" | jq -r '.additions')
+DELETIONS=$(echo "$PR_INFO" | jq -r '.deletions')
+FILES=$(echo "$PR_INFO" | jq -r '.changedFiles')
+BODY=$(echo "$PR_INFO" | jq -r '.body // "No description"')
+
+# Get diff
+DIFF=$(gh pr diff "$PR_NUM" --repo "$REPO" 2>/dev/null) || {
+  echo "Error: Could not fetch PR diff." >&2
+  exit 1
+}
+
+# Truncate diff if too large (keep first 50k chars)
+if [[ ${#DIFF} -gt 50000 ]]; then
+  DIFF="${DIFF:0:50000}
+
+[... diff truncated, ${#DIFF} total chars ...]"
+  echo "⚠️  Large diff truncated to 50k chars"
+fi
+
+PROMPT="You are a senior code reviewer. Review this pull request and provide:
+
+1. **Summary** - What does this PR do?
+2. **Strengths** - What's good about it?
+3. **Issues** - Any bugs, security issues, or problems? Be specific with line references.
+4. **Suggestions** - Improvements or nitpicks
+5. **Verdict** - APPROVE, REQUEST_CHANGES, or COMMENT
+
+Be concise and actionable. Skip obvious stuff.
+
+---
+
+**PR: $TITLE**
+**Author:** $AUTHOR
+**Stats:** +$ADDITIONS/-$DELETIONS across $FILES files
+
+**Description:**
+$BODY
+
+**Diff:**
+\`\`\`diff
+$DIFF
+\`\`\`"
+
+echo "🤖 Sending to $REVIEWER..."
+echo ""
+
+case "$REVIEWER" in
+  claude)
+    echo "$PROMPT" | claude --print
+    ;;
+  codex)
+    echo "$PROMPT" | codex --print
+    ;;
+  *)
+    echo "Error: Unknown reviewer '$REVIEWER'. Use 'claude' or 'codex'." >&2
+    exit 1
+    ;;
+esac
